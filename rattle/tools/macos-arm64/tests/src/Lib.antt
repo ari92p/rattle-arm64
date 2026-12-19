@@ -4,6 +4,7 @@
 -- subset check would otherwise prevent the rejection cases reaching it.
 from RattleDarwin.Machine use emit
 use RattleLanguage.Syntax as Mir
+from Prim.Native.Nat use ℕ
 from std.Bool use Bool, false, true
 from std.List use [], ◌∷◌
 from std.Option use none, some
@@ -84,3 +85,75 @@ strict_overflow = refl
 
 strict_boundary : emits (sum Mir.strict (Mir.constant byte 254)) ≡ true
 strict_boundary = refl
+
+-- Conditions read a bool slot. Both branches are emitted, so both are checked.
+abbrev flagged : Mir.Body → Mir.Function
+flagged code = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = [];
+  result = byte;
+  variables = [ byte, Mir.non_null, Mir.bool ];
+  body = code;
+}
+
+abbrev emits_flagged : Mir.Body → Bool
+emits_flagged code = elim (emit (flagged code)) [ some _ ↦ true | none ↦ false ]
+
+abbrev compare : Mir.BinaryOp → ℕ → Mir.Body → Mir.Body
+compare op y rest =
+    Mir.seq (Mir.assign 2 (Mir.binary op byte (Mir.constant byte 3) (Mir.constant byte y))) rest
+
+abbrev pick : Mir.Body
+pick = Mir.seq (Mir.cond (Mir.copy 2)
+    (Mir.seq (Mir.return (Mir.constant byte 10)) Mir.skip)
+    (Mir.seq (Mir.return (Mir.constant byte 20)) Mir.skip)) Mir.skip
+
+branch_lt : emits_flagged (compare Mir.lt 5 pick) ≡ true
+branch_lt = refl
+
+branch_eq : emits_flagged (compare Mir.eq 3 pick) ≡ true
+branch_eq = refl
+
+branch_gt : emits_flagged (compare Mir.gt 1 pick) ≡ true
+branch_gt = refl
+
+-- A branch can fall through to the rest of the function after leaving its block.
+abbrev joined : Mir.Body
+joined = Mir.seq (Mir.block (Mir.seq (Mir.cond (Mir.copy 2)
+    Mir.skip (Mir.seq (Mir.exit 0) Mir.skip))
+    (Mir.seq (Mir.assign 0 (Mir.operand (Mir.constant byte 10))) (Mir.seq (Mir.exit 0) Mir.skip)))) (
+    Mir.seq (Mir.assign 0 (Mir.operand (Mir.constant byte 20)))
+      (Mir.seq (Mir.return (Mir.copy 0)) Mir.skip))
+
+branch_joined : emits_flagged (compare Mir.lt 5 joined) ≡ true
+branch_joined = refl
+
+abbrev nested_if : Mir.Body
+nested_if = Mir.seq (Mir.cond (Mir.copy 2) pick pick) Mir.skip
+
+branch_nested : emits_flagged (compare Mir.lt 5 nested_if) ≡ true
+branch_nested = refl
+
+unset_condition : emits_flagged pick ≡ false
+unset_condition = refl
+
+non_byte_condition : emits_flagged (Mir.seq (Mir.cond (Mir.constant byte 2) done done) Mir.skip) ≡ false
+non_byte_condition = refl
+
+abbrev overflow_branch : Mir.Body
+overflow_branch = Mir.seq (Mir.cond (Mir.copy 2) done (sum Mir.strict (Mir.constant byte 255))) Mir.skip
+
+overflow_in_unchosen_branch : emits_flagged (compare Mir.lt 5 overflow_branch) ≡ false
+overflow_in_unchosen_branch = refl
+
+abbrev uninitialized_branch : Mir.Body
+uninitialized_branch = Mir.seq (Mir.cond (Mir.copy 2) done (Mir.seq (Mir.return (Mir.copy 0)) Mir.skip)) Mir.skip
+
+uninitialized_in_branch : emits_flagged (compare Mir.lt 5 uninitialized_branch) ≡ false
+uninitialized_in_branch = refl
+
+branch_without_return : emits_flagged (compare Mir.lt 5 (Mir.seq (Mir.cond (Mir.copy 2) done Mir.skip) Mir.skip)) ≡ false
+branch_without_return = refl
+
+signed_compare : emits_flagged (Mir.seq (Mir.assign 2 (Mir.binary Mir.lt (Mir.int Mir.i8) (Mir.constant byte 3) (Mir.constant byte 5))) pick) ≡ false
+signed_compare = refl

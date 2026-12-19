@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Straight-line Darwin arm64 code for the byte subset of typed MIR.
+-- Darwin arm64 code for the byte and bool subset of typed MIR, with conditional branches.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from Prim.Native.String use String, slice, ◌++◌
 from RattleLanguage.Options use any, bind, only_if, repeat, ◌>>=◌
@@ -41,29 +41,46 @@ abbrev place : List Mir.Local → Mir.Place → Option Mir.Local
 place live (Mir.deref (Mir.copy x) (Mir.int Mir.u8)) = only_if (any (eqb x) live) x
 place _ _ = none
 
+abbrev flag : Bool → ℕ
+flag true = 1
+flag false = 0
+
+abbrev compared : String → Bool → Code
+compared condition result = (flag result, "|cmp w0, w1|cset w0, " ++ condition)
+
 abbrev arithmetic : Mir.BinaryOp → ℕ → ℕ → Option Code
 arithmetic (Mir.add Mir.strict) x y = only_if (ltb (x + y) 256) (x + y, "|add w0, w0, w1")
 arithmetic (Mir.sub Mir.strict) x y = if ltb x y then none else some (x - y, "|sub w0, w0, w1")
 arithmetic (Mir.mul Mir.strict) x y = only_if (ltb (x * y) 256) (x * y, "|mul w0, w0, w1")
+arithmetic Mir.eq x y = some (compared "eq" (eqb x y))
+arithmetic Mir.lt x y = some (compared "lo" (ltb x y))
+arithmetic Mir.gt x y = some (compared "hi" (ltb y x))
 arithmetic _ _ _ = none
 
--- A continuation emits the reachable suffix given the current slot values.
+-- A continuation emits the reachable suffix given a branch path and the current slot
+-- values. The path makes the labels of a suffix that every branch repeats unique.
 abbrev Next : Type 0
-Next = Values → Option String
+Next = String → Values → Option String
 
-abbrev write : Values → Mir.Local → Next → Code → Option String
-write values x next (n, code) = do
-  rest ← next (set values x (some n))
+abbrev write : String → Values → Mir.Local → Next → Code → Option String
+write tag values x next (n, code) = do
+  rest ← next tag (set values x (some n))
   some (code ++ ("|strb w0, " ++ (address x ++ rest)))
 
 mod _ (types : List Mir.Ty) where
   abbrev byte_local : Mir.Local → Bool
-  byte_local x = elim (get_elem? types x) [ some (Mir.int Mir.u8) ↦ true | _ ↦ false ]
+  byte_local x = elim (get_elem? types x) [
+    | some (Mir.int Mir.u8) ↦ true
+    | some Mir.bool ↦ true
+    | _ ↦ false
+  ]
 
   abbrev operand : Values → String → Mir.Operand → Option Code
   operand values reg (Mir.copy x) = if byte_local x then read values reg x else none
   operand _ reg (Mir.constant (Mir.int Mir.u8) n) =
       only_if (ltb n 256) (n, "|mov " ++ (reg ++ (", #" ++ digits 4 n)))
+  operand _ reg (Mir.constant Mir.bool n) =
+      only_if (ltb n 2) (n, "|mov " ++ (reg ++ (", #" ++ digits 4 n)))
   operand _ _ _ = none
 
   abbrev rvalue : List Mir.Local → Values → Mir.Rvalue → Option Code
@@ -76,33 +93,48 @@ mod _ (types : List Mir.Ty) where
     some (n, a ++ (b ++ instruction))
   rvalue _ _ _ = none
 
+  abbrev branches : String → String → (String → Option String) → (String → Option String)
+      → Option String
+  branches test tag on_true on_false = do
+    taken ← on_true (tag ++ "t")
+    skipped ← on_false (tag ++ "f")
+    some (test ++ ("|cbz w0, Lf" ++ (tag ++ (taken ++ ("|b Lend|Lf" ++ (tag ++ (":" ++ skipped)))))))
+
   -- Only blocks push exit targets, innermost first. Each continuation
   -- captures the live storage at its destination. Return ignores the suffix.
+  -- Both branches of a condition emit the whole suffix, and every path ends in the
+  -- epilogue at Lend, so the true branch jumps there and the false branch falls in.
   abbrev body : Mir.Body → List Mir.Local → List Next → Next → Next
-  body Mir.skip _ _ next values = next values
-  body (Mir.seq (Mir.assign x rhs) rest) live exits next values =
+  body Mir.skip _ _ next tag values = next tag values
+  body (Mir.seq (Mir.assign x rhs) rest) live exits next tag values =
       if byte_local x
-      then bind (rvalue live values rhs) (write values x (body rest live exits next))
+      then bind (rvalue live values rhs) (write tag values x (body rest live exits next))
       else none
-  body (Mir.seq (Mir.store dst arg) rest) live exits next values = do
+  body (Mir.seq (Mir.store dst arg) rest) live exits next tag values = do
     x ← place live dst
-    bind (operand values "w0" arg) (write values x (body rest live exits next))
-  body (Mir.seq (Mir.with_storage x (Mir.int Mir.u8) inner) rest) live exits next values =
+    bind (operand values "w0" arg) (write tag values x (body rest live exits next))
+  body (Mir.seq (Mir.with_storage x (Mir.int Mir.u8) inner) rest) live exits next tag values =
       elim (get_elem? types x) [
         | some Mir.non_null ↦
             if any (eqb x) live then none
-            else body inner (x ∷ live) exits (body rest live exits next) (set values x none)
+            else body inner (x ∷ live) exits (body rest live exits next) tag (set values x none)
         | _ ↦ none
       ]
-  body (Mir.seq (Mir.block inner) rest) live exits next values =
-      let after = body rest live exits next in body inner live (after ∷ exits) after values
-  body (Mir.seq (Mir.exit depth) _) _ exits _ values = do
+  body (Mir.seq (Mir.block inner) rest) live exits next tag values =
+      let after = body rest live exits next in body inner live (after ∷ exits) after tag values
+  body (Mir.seq (Mir.cond c on_true on_false) rest) live exits next tag values =
+      let after = body rest live exits next in
+      bind (operand values "w0" c) λ (n, test).
+      bind (only_if (ltb n 2) true) λ _.
+      branches test tag (λ t. body on_true live exits after t values)
+          (λ t. body on_false live exits after t values)
+  body (Mir.seq (Mir.exit depth) _) _ exits _ tag values = do
     resume ← get_elem? exits depth
-    resume values
-  body (Mir.seq (Mir.return arg) _) _ _ _ values = do
+    resume tag values
+  body (Mir.seq (Mir.return arg) _) _ _ _ _ values = do
     (_, code) ← operand values "w0" arg
     some code
-  body _ _ _ _ _ = none
+  body _ _ _ _ _ _ = none
 
 abbrev signature : ℕ → List Mir.Ty → Mir.Ty → Bool
 signature zero [] (Mir.int Mir.u8) = true
@@ -116,7 +148,7 @@ emit f =
     let frame = ((count + 15) / 16) * 16 in
     if signature f.generics.parameter_count f.parameters f.result && ltb frame 4096
     then do
-      code ← body f.variables f.body [] [] (λ _. none) (repeat count none)
+      code ← body f.variables f.body [] [] (λ _ _. none) "" (repeat count none)
       let size = digits 4 frame
-      some ("sub sp, sp, #" ++ (size ++ (code ++ ("|add sp, sp, #" ++ size))))
+      some ("sub sp, sp, #" ++ (size ++ (code ++ ("|Lend:|add sp, sp, #" ++ size))))
     else none
