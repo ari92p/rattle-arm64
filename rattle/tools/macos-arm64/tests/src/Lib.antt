@@ -1,0 +1,86 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- These cases call the emitter with typed values, not source strings. The
+-- subset check would otherwise prevent the rejection cases reaching it.
+from RattleDarwin.Machine use emit
+use RattleLanguage.Syntax as Mir
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+abbrev byte : Mir.Ty
+byte = Mir.int Mir.u8
+
+abbrev entry : Mir.Body → Mir.Function
+entry code = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = [];
+  result = byte;
+  variables = [ byte, Mir.non_null ];
+  body = code;
+}
+
+abbrev emits : Mir.Body → Bool
+emits code = elim (emit (entry code)) [ some _ ↦ true | none ↦ false ]
+
+abbrev done : Mir.Body
+done = Mir.seq (Mir.return (Mir.constant byte 42)) Mir.skip
+
+-- exit 1 leaves both blocks. Storage is not an exit target, so neither
+-- unreachable can execute. Reaching the return still requires the outer tail.
+abbrev trap : Mir.Body
+trap = Mir.seq Mir.unreachable Mir.skip
+
+abbrev nested : Mir.Body
+nested = Mir.seq (Mir.block (
+    Mir.seq (Mir.with_storage 1 byte (
+      Mir.seq (Mir.block (Mir.seq (Mir.exit 1) Mir.skip)) trap)) trap)) done
+
+storage_preserves_depth : emits nested ≡ true
+storage_preserves_depth = refl
+
+bad_depth : emits (Mir.seq (Mir.exit 0) done) ≡ false
+bad_depth = refl
+
+missing_return : emits Mir.skip ≡ false
+missing_return = refl
+
+reached_trap : emits trap ≡ false
+reached_trap = refl
+
+unknown_local : emits (Mir.seq (Mir.return (Mir.copy 2)) Mir.skip) ≡ false
+unknown_local = refl
+
+uninitialized : emits (Mir.seq (Mir.return (Mir.copy 0)) Mir.skip) ≡ false
+uninitialized = refl
+
+pointer_as_byte : emits (Mir.seq (Mir.return (Mir.copy 1)) Mir.skip) ≡ false
+pointer_as_byte = refl
+
+abbrev slot : Mir.Place
+slot = Mir.deref (Mir.copy 1) byte
+
+-- Writing a scoped slot is valid; reading it after its lifetime is not.
+abbrev expired : Mir.Body
+expired = Mir.seq (Mir.with_storage 1 byte (
+    Mir.seq (Mir.store slot (Mir.constant byte 17)) Mir.skip)) (
+    Mir.seq (Mir.assign 0 (Mir.load slot)) (Mir.seq (Mir.return (Mir.copy 0)) Mir.skip))
+
+expired_storage : emits expired ≡ false
+expired_storage = refl
+
+unsupported_call : emits (Mir.seq (Mir.call 0 (Mir.function 7 []) []) done) ≡ false
+unsupported_call = refl
+
+abbrev sum : Mir.Mode → Mir.Operand → Mir.Body
+sum mode n = Mir.seq (Mir.assign 0 (Mir.binary (Mir.add mode) byte n (Mir.constant byte 1))) done
+
+wrong_mode : emits (sum Mir.wrapping (Mir.constant byte 1)) ≡ false
+wrong_mode = refl
+
+strict_overflow : emits (sum Mir.strict (Mir.constant byte 255)) ≡ false
+strict_overflow = refl
+
+strict_boundary : emits (sum Mir.strict (Mir.constant byte 254)) ≡ true
+strict_boundary = refl

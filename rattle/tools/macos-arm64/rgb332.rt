@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Pack pre-quantized color channels into RRRGGGBB: 101 010 11 = 0xAB.
+fn main() -> u8 {
+    let red: u8 = 5;
+    let green: u8 = 2;
+    let blue: u8 = 3;
+    let high: u8 = red * 32 + green * 4;
+    high + blue
+}

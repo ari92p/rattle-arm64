@@ -1,0 +1,122 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Straight-line Darwin arm64 code for the byte subset of typed MIR.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Prim.Native.String use String, slice, ◌++◌
+from RattleLanguage.Options use any, bind, only_if, repeat, ◌>>=◌
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Tests use if◌then◌else◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length, set
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- All immediates fit in four decimal digits, including the frame size.
+abbrev digits : (fuel n : ℕ) → String
+digits zero _ = ""
+digits (suc fuel) n =
+    let last = slice "0123456789" (n % 10) (n % 10 + 1) in
+    if ltb n 10 then last else digits fuel (n / 10) ++ last
+
+-- A byte local gets one stack byte. A with_storage pointer can only be
+-- dereferenced directly, so its slot holds the pointee itself.
+abbrev address : Mir.Local → String
+address x = "[sp, #" ++ (digits 4 x ++ "]")
+
+-- Track initialization and strict arithmetic independently of the emitted
+-- loads, stores and operations. Each instruction after the prologue starts with |.
+abbrev Values : Type 0
+Values = List (Option ℕ)
+
+abbrev Code : Type 0
+Code = ℕ × String
+
+abbrev read : Values → String → Mir.Local → Option Code
+read values reg x = do
+  n ← get_or values x none
+  some (n, "|ldrb " ++ (reg ++ (", " ++ address x)))
+
+abbrev place : List Mir.Local → Mir.Place → Option Mir.Local
+place live (Mir.deref (Mir.copy x) (Mir.int Mir.u8)) = only_if (any (eqb x) live) x
+place _ _ = none
+
+abbrev arithmetic : Mir.BinaryOp → ℕ → ℕ → Option Code
+arithmetic (Mir.add Mir.strict) x y = only_if (ltb (x + y) 256) (x + y, "|add w0, w0, w1")
+arithmetic (Mir.sub Mir.strict) x y = if ltb x y then none else some (x - y, "|sub w0, w0, w1")
+arithmetic (Mir.mul Mir.strict) x y = only_if (ltb (x * y) 256) (x * y, "|mul w0, w0, w1")
+arithmetic _ _ _ = none
+
+-- A continuation emits the reachable suffix given the current slot values.
+abbrev Next : Type 0
+Next = Values → Option String
+
+abbrev write : Values → Mir.Local → Next → Code → Option String
+write values x next (n, code) = do
+  rest ← next (set values x (some n))
+  some (code ++ ("|strb w0, " ++ (address x ++ rest)))
+
+mod _ (types : List Mir.Ty) where
+  abbrev byte_local : Mir.Local → Bool
+  byte_local x = elim (get_elem? types x) [ some (Mir.int Mir.u8) ↦ true | _ ↦ false ]
+
+  abbrev operand : Values → String → Mir.Operand → Option Code
+  operand values reg (Mir.copy x) = if byte_local x then read values reg x else none
+  operand _ reg (Mir.constant (Mir.int Mir.u8) n) =
+      only_if (ltb n 256) (n, "|mov " ++ (reg ++ (", #" ++ digits 4 n)))
+  operand _ _ _ = none
+
+  abbrev rvalue : List Mir.Local → Values → Mir.Rvalue → Option Code
+  rvalue _ values (Mir.operand arg) = operand values "w0" arg
+  rvalue live values (Mir.load src) = bind (place live src) (read values "w0")
+  rvalue _ values (Mir.binary op (Mir.int Mir.u8) left right) = do
+    (x, a) ← operand values "w0" left
+    (y, b) ← operand values "w1" right
+    (n, instruction) ← arithmetic op x y
+    some (n, a ++ (b ++ instruction))
+  rvalue _ _ _ = none
+
+  -- Only blocks push exit targets, innermost first. Each continuation
+  -- captures the live storage at its destination. Return ignores the suffix.
+  abbrev body : Mir.Body → List Mir.Local → List Next → Next → Next
+  body Mir.skip _ _ next values = next values
+  body (Mir.seq (Mir.assign x rhs) rest) live exits next values =
+      if byte_local x
+      then bind (rvalue live values rhs) (write values x (body rest live exits next))
+      else none
+  body (Mir.seq (Mir.store dst arg) rest) live exits next values = do
+    x ← place live dst
+    bind (operand values "w0" arg) (write values x (body rest live exits next))
+  body (Mir.seq (Mir.with_storage x (Mir.int Mir.u8) inner) rest) live exits next values =
+      elim (get_elem? types x) [
+        | some Mir.non_null ↦
+            if any (eqb x) live then none
+            else body inner (x ∷ live) exits (body rest live exits next) (set values x none)
+        | _ ↦ none
+      ]
+  body (Mir.seq (Mir.block inner) rest) live exits next values =
+      let after = body rest live exits next in body inner live (after ∷ exits) after values
+  body (Mir.seq (Mir.exit depth) _) _ exits _ values = do
+    resume ← get_elem? exits depth
+    resume values
+  body (Mir.seq (Mir.return arg) _) _ _ _ values = do
+    (_, code) ← operand values "w0" arg
+    some code
+  body _ _ _ _ _ = none
+
+abbrev signature : ℕ → List Mir.Ty → Mir.Ty → Bool
+signature zero [] (Mir.int Mir.u8) = true
+signature _ _ _ = false
+
+-- The aligned stack adjustment and every byte offset fit a 12-bit immediate.
+-- Falling off the function, like an exit with no target, fails emission.
+abbrev pub emit : Mir.Function → Option String
+emit f =
+    let count = length f.variables in
+    let frame = ((count + 15) / 16) * 16 in
+    if signature f.generics.parameter_count f.parameters f.result && ltb frame 4096
+    then do
+      code ← body f.variables f.body [] [] (λ _. none) (repeat count none)
+      let size = digits 4 frame
+      some ("sub sp, sp, #" ++ (size ++ (code ++ ("|add sp, sp, #" ++ size))))
+    else none

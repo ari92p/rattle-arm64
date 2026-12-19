@@ -1,4 +1,19 @@
-# Rattle
+# Rattle ARM64
+
+[ari92p/rattle-arm64](https://github.com/ari92p/rattle-arm64) is an experimental fork of
+[Anthropic's Rattle](https://github.com/anthropics/rattle). It lowers typed MIR from the upstream
+reference front end to ARM64 assembly and native Mach-O executables on Apple Silicon, without
+Rosetta or Linux.
+
+**[Build on macOS](rattle/tools/macos-arm64/README.md)** · [RGB332 example](rattle/tools/macos-arm64/rgb332.rt) · [ARM64 backend](rattle/tools/macos-arm64/src/Machine.antt) · [Tests](rattle/tools/macos-arm64/smoke.sh)
+
+The current subset supports a single `main` returning `u8`, immutable byte locals, and
+checked arithmetic. This is **not** the full self-hosted compiler. The reference still uses
+the x86-64 target model, and the Linux correctness proofs do **not** cover the ARM64 output.
+
+---
+
+## Upstream Rattle (x86-64 Linux)
 
 Research preview. Not maintained and not accepting contributions.
 

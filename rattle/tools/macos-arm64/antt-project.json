@@ -1,0 +1,16 @@
+{
+  "name": "RattleDarwin",
+  "mounts": {
+    "Rattle.base.specs": "../../reference/mounts/base",
+    "Rattle.limits.specs": "../../reference/mounts/limits",
+    "Rattle.std_lemmas.specs": "../../reference/mounts/std_lemmas",
+    "Rattle.syntax.specs": "../../reference/mounts/syntax",
+    "Rattle.syntax.types": "../../reference/mounts/syntax_types",
+    "RattleLanguage": "../../logic/semantics/language",
+    "RattleLemmas": "../../reference/mounts/lemmas",
+    "RattleReference": "../../reference",
+    "native": "../../antt/lib/native",
+    "std": "../../antt/lib"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

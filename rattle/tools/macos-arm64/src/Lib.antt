@@ -1,0 +1,124 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Experimental Darwin arm64 lowering for immutable u8 locals and arithmetic.
+pub mod Machine
+pub mod Reference
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from Prim.Native.String use String, ◌++◌
+from Rattle.base.specs.Text use Text
+from Rattle.std_lemmas.specs.Comparisons use bytes_eq
+from Rattle.syntax.specs.Ast use Ast, Sort
+from Rattle.syntax.specs.Grammar use body, file, identifier, parse
+from Rattle.syntax.specs.Input use from_source
+from Rattle.syntax.specs.Literals use Value, literal_value
+from Rattle.syntax.specs.Lookahead use at, at_list_end, at_word, non, ◌or◌
+from Rattle.syntax.specs.Notation use Rule, is, repeat, token, ◌<·◌, ◌~◌, ◌⇒◌, ◌∣◌
+from Rattle.syntax.specs.Tokens use decimal_end
+from Rattle.syntax.types use
+    CloseBrace, ColonColon, Minus, Plus, Pound, Star, token-TokenKind as TokenKind
+from RattleDarwin.Machine use emit
+from RattleDarwin.Reference use Report, inspect as reference_main
+from RattleLemmas.Options use is_none
+from RattleLemmas.Tests use if◌then◌else◌
+from RattleLemmas.Text use codes
+from RattleReference.Prelude.Actions use accepted, refused
+from RattleReference.Prelude.Failures use Failure
+from native.Bool use ltb
+from native.List use drop, length
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, bind, none, some
+
+-- The reference front end does not prove strict arithmetic safe. Check the
+-- value of each source operation, but never generate code from this value.
+abbrev checked : ℕ → Option ℕ
+checked n = if ltb n 256 then some n else none
+
+abbrev literal_byte : Text → Option ℕ
+literal_byte word = elim (literal_value word) [
+  | some (Value.integer n suffix) ↦
+      if bytes_eq (drop (decimal_end word 0) word) suffix
+          && (bytes_eq suffix [] || bytes_eq suffix (codes "u8"))
+      then checked n
+      else none
+  | _ ↦ none
+]
+
+abbrev combine : ℕ → TokenKind → ℕ → Option ℕ
+combine x Plus y = checked (x + y)
+combine x Minus y = if ltb x y then none else some (x - y)
+combine x Star y = checked (x * y)
+combine _ _ _ = none
+
+abbrev Locals : Type 0
+Locals = List (Text × ℕ)
+
+abbrev lookup : Locals → Text → Option ℕ
+lookup [] _ = none
+lookup ((key, read) ∷ rest) name = if bytes_eq key name then some read else lookup rest name
+
+abbrev simple_name : Ast Sort.path → Option Text
+simple_name (Ast.plain_path (Ast.cons (Ast.plain_segment name Ast.nil) Ast.nil)) = some name
+simple_name _ = none
+
+abbrev check_expr : Locals → Ast Sort.expr → Option ℕ
+check_expr _ (Ast.literal word) = literal_byte word
+check_expr locals (Ast.named path) = bind (simple_name path) (lookup locals)
+check_expr locals (Ast.binary left op right) =
+    bind (check_expr locals left) λ a. bind (check_expr locals right) λ b. combine a op b
+check_expr _ _ = none
+
+-- Keep the existing source subset: up to eight distinct typed bindings.
+abbrev statements : Locals → Ast (Sort.many Sort.statement) → Option ℕ
+statements locals (Ast.cons (Ast.evaluate expression false) Ast.nil) = check_expr locals expression
+statements locals
+    (Ast.cons (Ast.let_statement (Ast.path_pattern path) (Ast.some (Ast.named_type ty))
+        (Ast.some rhs) Ast.none) rest) =
+    bind (simple_name path) λ name.
+    bind (simple_name ty) λ annotation.
+    if ltb (length locals) 8 && bytes_eq annotation (codes "u8") && is_none (lookup locals name)
+    then bind (check_expr locals rhs) (λ init. statements ((name, init) ∷ locals) rest)
+    else none
+statements _ _ = none
+
+-- The AST erases statement hints, some pattern and type parentheses, and
+-- empty generic lists. Keep the plain spellings using the grammar's tokens.
+abbrev body_token : Rule Text
+body_token =
+    "let" ⇒ identifier ~ ":" <· identifier ~ "="
+    ∣ token (non (at Pound or at ColonColon))
+
+abbrev plain_syntax : ℕ → Rule Bool
+plain_syntax limit =
+    is true ~ "fn" <· token (at_word (codes "main")) ~ "(" ~ ")" ~ "->"
+    <· token (at_word (codes "u8")) ~ "{" <· repeat limit (at_list_end CloseBrace) body_token ~ "}"
+
+abbrev program : Text → Option ℕ
+program source = bind (parse (plain_syntax (length source)) (from_source source)) λ _.
+    elim (file source) [
+      | some (Ast.cons (Ast.declared Ast.nil Ast.private _
+          (Ast.function_item none _ Ast.nil Ast.nil (Ast.some _) Ast.nil Ast.nil (some input)))
+          Ast.nil) ↦ bind (body input) (statements [])
+      | _ ↦ none
+    ]
+
+-- All outputs pass through the same typed front end. Only the diagnostic
+-- dump prints the MIR; the backend receives the Function itself.
+abbrev pub inspect : Text → Report
+inspect source = elim (program source) [
+  | some _ ↦ reference_main source
+  | none ↦ refused (Failure.invalid "expected fn main() -> u8 with a supported expression in range")
+]
+
+abbrev pub compile : Text → String
+compile source = elim (inspect source) [
+  | accepted (entry, _) ↦ elim (emit entry) [
+      | some instructions ↦ "ok:" ++ instructions
+      | none ↦ "error: unsupported MIR in ARM64 backend"
+    ]
+  | refused (Failure.invalid reason) ↦ "error: " ++ reason
+  | refused (Failure.undecided reason) ↦ "error: reference front end undecided: " ++ reason
+  | refused (Failure.internal_error reason) ↦ "error: reference front end failed: " ++ reason
+  | refused Failure.no_fuel ↦ "error: reference front end ran out of fuel"
+]

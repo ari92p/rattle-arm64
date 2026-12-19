@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn main() -> u8 {
+    (10 - 3) * (2 + 4)
+}

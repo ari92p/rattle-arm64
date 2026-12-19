@@ -1,0 +1,9 @@
+{
+  "name": "DarwinMachineTests",
+  "mounts": {
+    "RattleDarwin": "..",
+    "RattleLanguage": "../../../logic/semantics/language",
+    "std": "../../../antt/lib"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}
