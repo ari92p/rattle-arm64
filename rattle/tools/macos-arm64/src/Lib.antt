@@ -4,7 +4,7 @@
 pub mod Machine
 pub mod Reference
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
 from Prim.Native.String use String, ◌++◌
 from Rattle.base.specs.Text use Text
 from Rattle.std_lemmas.specs.Comparisons use bytes_eq
@@ -16,7 +16,7 @@ from Rattle.syntax.specs.Lookahead use at, at_list_end, at_word, non, ◌or◌
 from Rattle.syntax.specs.Notation use Rule, is, repeat, token, ◌<·◌, ◌~◌, ◌⇒◌, ◌∣◌
 from Rattle.syntax.specs.Tokens use decimal_end
 from Rattle.syntax.types use
-    CloseBrace, ColonColon, EqEq, Gt, Lt, Minus, Plus, Pound, Star, token-TokenKind as TokenKind
+    CloseBrace, ColonColon, Eq, EqEq, Gt, Lt, Minus, Plus, Pound, Star, token-TokenKind as TokenKind
 from RattleDarwin.Machine use emit
 from RattleDarwin.Reference use Report, inspect as reference_main
 from RattleLemmas.Options use is_none
@@ -51,12 +51,20 @@ combine x Minus y = if ltb x y then none else some (x - y)
 combine x Star y = checked (x * y)
 combine _ _ _ = none
 
+-- Each local keeps whether it is `mut` and its current value.
 abbrev Locals : Type 0
-Locals = List (Text × ℕ)
+Locals = List (Text × (Bool × ℕ))
 
 abbrev lookup : Locals → Text → Option ℕ
 lookup [] _ = none
-lookup ((key, read) ∷ rest) name = if bytes_eq key name then some read else lookup rest name
+lookup ((key, (_, read)) ∷ rest) name = if bytes_eq key name then some read else lookup rest name
+
+abbrev assign : Locals → Text → ℕ → Option Locals
+assign [] _ _ = none
+assign ((key, (mutable, old)) ∷ rest) name value =
+    if bytes_eq key name
+    then if mutable then some ((key, (mutable, value)) ∷ rest) else none
+    else bind (assign rest name value) λ updated. some ((key, (mutable, old)) ∷ updated)
 
 abbrev simple_name : Ast Sort.path → Option Text
 simple_name (Ast.plain_path (Ast.cons (Ast.plain_segment name Ast.nil) Ast.nil)) = some name
@@ -84,24 +92,60 @@ check_expr locals
     some (if truth then taken else other)
 check_expr _ _ = none
 
--- Keep the existing source subset: up to eight distinct typed bindings.
+abbrev let_name : Ast Sort.pat → Option (Bool × Text)
+let_name (Ast.path_pattern path) = bind (simple_name path) λ name. some (false, name)
+let_name (Ast.binding false access name) = if access.is_pinned then none else some (access.is_mutable, name)
+let_name _ = none
+
+abbrev test : Locals → Ast Sort.expr → Option Bool
+test locals (Ast.binary left op right) =
+    bind (check_expr locals left) λ a. bind (check_expr locals right) λ b. compare a op b
+test _ _ = none
+
+-- A loop body is a list of assignments to `mut` locals.
+abbrev run_block : Locals → Ast (Sort.many Sort.statement) → Option Locals
+run_block locals Ast.nil = some locals
+run_block locals
+    (Ast.cons (Ast.evaluate (Ast.binary (Ast.named path) Eq rhs) true) rest) =
+    bind (simple_name path) λ name. bind (check_expr locals rhs) λ value.
+    bind (assign locals name value) λ updated. run_block updated rest
+run_block _ _ = none
+
+-- The check runs the program, since it has no input. A loop that is still
+-- going after the fuel is gone is refused, as is any overflow on the way.
+abbrev run_while : ℕ → Locals → Ast Sort.expr → Ast (Sort.many Sort.statement) → Option Locals
+run_while zero _ _ _ = none
+run_while (suc fuel) locals condition body =
+    bind (test locals condition) λ truth.
+    if truth
+    then bind (run_block locals body) (λ updated. run_while fuel updated condition body)
+    else some locals
+
+-- Up to eight distinct typed bindings, assignments, `while` loops and a final expression.
 abbrev statements : Locals → Ast (Sort.many Sort.statement) → Option ℕ
 statements locals (Ast.cons (Ast.evaluate expression false) Ast.nil) = check_expr locals expression
 statements locals
-    (Ast.cons (Ast.let_statement (Ast.path_pattern path) (Ast.some (Ast.named_type ty))
+    (Ast.cons (Ast.let_statement pattern (Ast.some (Ast.named_type ty))
         (Ast.some rhs) Ast.none) rest) =
-    bind (simple_name path) λ name.
+    bind (let_name pattern) λ (mutable, name).
     bind (simple_name ty) λ annotation.
     if ltb (length locals) 8 && bytes_eq annotation (codes "u8") && is_none (lookup locals name)
-    then bind (check_expr locals rhs) (λ init. statements ((name, init) ∷ locals) rest)
+    then bind (check_expr locals rhs)
+        (λ init. statements ((name, (mutable, init)) ∷ locals) rest)
     else none
+statements locals
+    (Ast.cons (Ast.evaluate (Ast.binary (Ast.named path) Eq rhs) true) rest) =
+    bind (simple_name path) λ name. bind (check_expr locals rhs) λ value.
+    bind (assign locals name value) λ updated. statements updated rest
+statements locals (Ast.cons (Ast.evaluate (Ast.while none condition body) _) rest) =
+    bind (run_while 1000 locals condition body) λ updated. statements updated rest
 statements _ _ = none
 
 -- The AST erases statement hints, some pattern and type parentheses, and
 -- empty generic lists. Keep the plain spellings using the grammar's tokens.
 abbrev body_token : Rule Text
 body_token =
-    "let" ⇒ identifier ~ ":" <· identifier ~ "="
+    "let" ⇒ ("mut" ⇒ identifier ∣ identifier) ~ ":" <· identifier ~ "="
     ∣ token (non (at Pound or at ColonColon))
 
 abbrev plain_syntax : ℕ → Rule Bool

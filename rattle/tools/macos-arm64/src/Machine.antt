@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Darwin arm64 code for the byte and bool subset of typed MIR, with conditional branches.
+-- Darwin arm64 code for the byte, bool and unit subset of typed MIR, with branches and loops.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from Prim.Native.String use String, slice, ◌++◌
 from RattleLanguage.Options use any, bind, only_if, repeat, ◌>>=◌
@@ -8,7 +8,7 @@ use RattleLanguage.Syntax as Mir
 from RattleLemmas.Tests use if◌then◌else◌
 from native.Bool use eqb, ltb
 from native.List use get_elem?, get_or, length, set
-from std.Bool use Bool, false, true, ◌&&◌
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 
@@ -32,13 +32,26 @@ Values = List (Option ℕ)
 abbrev Code : Type 0
 Code = ℕ × String
 
+-- A slot that is initialized but has no value known at compile time, as inside a loop.
+abbrev unknown : ℕ
+unknown = 256
+
+abbrev known : ℕ → Bool
+known n = ltb n 256
+
+abbrev slot_type : Mir.Ty → Bool
+slot_type (Mir.int Mir.u8) = true
+slot_type Mir.bool = true
+slot_type Mir.unit = true
+slot_type _ = false
+
 abbrev read : Values → String → Mir.Local → Option Code
 read values reg x = do
   n ← get_or values x none
   some (n, "|ldrb " ++ (reg ++ (", " ++ address x)))
 
 abbrev place : List Mir.Local → Mir.Place → Option Mir.Local
-place live (Mir.deref (Mir.copy x) (Mir.int Mir.u8)) = only_if (any (eqb x) live) x
+place live (Mir.deref (Mir.copy x) ty) = only_if (any (eqb x) live && slot_type ty) x
 place _ _ = none
 
 abbrev flag : Bool → ℕ
@@ -48,14 +61,40 @@ flag false = 0
 abbrev compared : String → Bool → Code
 compared condition result = (flag result, "|cmp w0, w1|cset w0, " ++ condition)
 
+-- Known operands are checked now. An overflow that depends on a loop faults at run time.
+abbrev exact : Mir.BinaryOp → ℕ → ℕ → Option Code
+exact (Mir.add Mir.strict) x y = only_if (ltb (x + y) 256) (x + y, "|add w0, w0, w1")
+exact (Mir.sub Mir.strict) x y = if ltb x y then none else some (x - y, "|sub w0, w0, w1")
+exact (Mir.mul Mir.strict) x y = only_if (ltb (x * y) 256) (x * y, "|mul w0, w0, w1")
+exact Mir.eq x y = some (compared "eq" (eqb x y))
+exact Mir.lt x y = some (compared "lo" (ltb x y))
+exact Mir.gt x y = some (compared "hi" (ltb y x))
+exact _ _ _ = none
+
+abbrev checked : Mir.BinaryOp → Option Code
+checked (Mir.add Mir.strict) = some (unknown, "|add w0, w0, w1|cmp w0, #255|b.hi Ltrap")
+checked (Mir.sub Mir.strict) = some (unknown, "|cmp w0, w1|b.lo Ltrap|sub w0, w0, w1")
+checked (Mir.mul Mir.strict) = some (unknown, "|mul w0, w0, w1|cmp w0, #255|b.hi Ltrap")
+checked Mir.eq = some (unknown, "|cmp w0, w1|cset w0, eq")
+checked Mir.lt = some (unknown, "|cmp w0, w1|cset w0, lo")
+checked Mir.gt = some (unknown, "|cmp w0, w1|cset w0, hi")
+checked _ = none
+
 abbrev arithmetic : Mir.BinaryOp → ℕ → ℕ → Option Code
-arithmetic (Mir.add Mir.strict) x y = only_if (ltb (x + y) 256) (x + y, "|add w0, w0, w1")
-arithmetic (Mir.sub Mir.strict) x y = if ltb x y then none else some (x - y, "|sub w0, w0, w1")
-arithmetic (Mir.mul Mir.strict) x y = only_if (ltb (x * y) 256) (x * y, "|mul w0, w0, w1")
-arithmetic Mir.eq x y = some (compared "eq" (eqb x y))
-arithmetic Mir.lt x y = some (compared "lo" (ltb x y))
-arithmetic Mir.gt x y = some (compared "hi" (ltb y x))
-arithmetic _ _ _ = none
+arithmetic op x y = if known x && known y then exact op x y else checked op
+
+-- On entry to a loop every initialized slot may have changed. A jump back
+-- must not leave a slot uninitialized that the loop head treats as readable.
+abbrev generalize : Values → Values
+generalize [] = []
+generalize (none ∷ rest) = none ∷ generalize rest
+generalize (some _ ∷ rest) = some unknown ∷ generalize rest
+
+abbrev compatible : Values → Values → Bool
+compatible [] _ = true
+compatible (none ∷ head) (_ ∷ now) = compatible head now
+compatible (some _ ∷ head) (some _ ∷ now) = compatible head now
+compatible _ _ = false
 
 -- A continuation emits the reachable suffix given a branch path and the current slot
 -- values. The path makes the labels of a suffix that every branch repeats unique.
@@ -72,6 +111,7 @@ mod _ (types : List Mir.Ty) where
   byte_local x = elim (get_elem? types x) [
     | some (Mir.int Mir.u8) ↦ true
     | some Mir.bool ↦ true
+    | some Mir.unit ↦ true
     | _ ↦ false
   ]
 
@@ -79,6 +119,8 @@ mod _ (types : List Mir.Ty) where
   operand values reg (Mir.copy x) = if byte_local x then read values reg x else none
   operand _ reg (Mir.constant (Mir.int Mir.u8) n) =
       only_if (ltb n 256) (n, "|mov " ++ (reg ++ (", #" ++ digits 4 n)))
+  operand _ reg (Mir.constant Mir.unit n) =
+      only_if (eqb n 0) (n, "|mov " ++ (reg ++ (", #" ++ digits 4 n)))
   operand _ reg (Mir.constant Mir.bool n) =
       only_if (ltb n 2) (n, "|mov " ++ (reg ++ (", #" ++ digits 4 n)))
   operand _ _ _ = none
@@ -98,12 +140,12 @@ mod _ (types : List Mir.Ty) where
   branches test tag on_true on_false = do
     taken ← on_true (tag ++ "t")
     skipped ← on_false (tag ++ "f")
-    some (test ++ ("|cbz w0, Lf" ++ (tag ++ (taken ++ ("|b Lend|Lf" ++ (tag ++ (":" ++ skipped)))))))
+    some (test ++ ("|cbz w0, Lf" ++ (tag ++ (taken ++ ("|Lf" ++ (tag ++ (":" ++ skipped)))))))
 
   -- Only blocks push exit targets, innermost first. Each continuation
   -- captures the live storage at its destination. Return ignores the suffix.
-  -- Both branches of a condition emit the whole suffix, and every path ends in the
-  -- epilogue at Lend, so the true branch jumps there and the false branch falls in.
+  -- Both branches of a condition emit the whole suffix. Every path ends in a jump to
+  -- the epilogue at Lend, a jump back to a loop head, or a trap.
   abbrev body : Mir.Body → List Mir.Local → List Next → Next → Next
   body Mir.skip _ _ next tag values = next tag values
   body (Mir.seq (Mir.assign x rhs) rest) live exits next tag values =
@@ -113,10 +155,10 @@ mod _ (types : List Mir.Ty) where
   body (Mir.seq (Mir.store dst arg) rest) live exits next tag values = do
     x ← place live dst
     bind (operand values "w0" arg) (write tag values x (body rest live exits next))
-  body (Mir.seq (Mir.with_storage x (Mir.int Mir.u8) inner) rest) live exits next tag values =
+  body (Mir.seq (Mir.with_storage x ty inner) rest) live exits next tag values =
       elim (get_elem? types x) [
         | some Mir.non_null ↦
-            if any (eqb x) live then none
+            if any (eqb x) live || (if slot_type ty then false else true) then none
             else body inner (x ∷ live) exits (body rest live exits next) tag (set values x none)
         | _ ↦ none
       ]
@@ -125,15 +167,21 @@ mod _ (types : List Mir.Ty) where
   body (Mir.seq (Mir.cond c on_true on_false) rest) live exits next tag values =
       let after = body rest live exits next in
       bind (operand values "w0" c) λ (n, test).
-      bind (only_if (ltb n 2) true) λ _.
+      bind (only_if (ltb n 2 || eqb n unknown) true) λ _.
       branches test tag (λ t. body on_true live exits after t values)
           (λ t. body on_false live exits after t values)
   body (Mir.seq (Mir.exit depth) _) _ exits _ tag values = do
     resume ← get_elem? exits depth
-    resume tag values
+    resume (tag ++ "x") values
+  -- A loop repeats when its body ends or exits to it. The back edge needs no values.
+  body (Mir.seq (Mir.loop inner) _) live exits _ tag values =
+      let head = generalize values in
+      let back : Next = λ _ now. if compatible head now then some ("|b Lh" ++ tag) else none in
+      bind (body inner live (back ∷ exits) back (tag ++ "l") head) λ code.
+      some ("|Lh" ++ (tag ++ (":" ++ code)))
   body (Mir.seq (Mir.return arg) _) _ _ _ _ values = do
     (_, code) ← operand values "w0" arg
-    some code
+    some (code ++ "|b Lend")
   body _ _ _ _ _ _ = none
 
 abbrev signature : ℕ → List Mir.Ty → Mir.Ty → Bool
@@ -150,5 +198,5 @@ emit f =
     then do
       code ← body f.variables f.body [] [] (λ _ _. none) "" (repeat count none)
       let size = digits 4 frame
-      some ("sub sp, sp, #" ++ (size ++ (code ++ ("|Lend:|add sp, sp, #" ++ size))))
+      some ("sub sp, sp, #" ++ (size ++ (code ++ ("|Ltrap:|brk #1|Lend:|add sp, sp, #" ++ size))))
     else none

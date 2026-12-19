@@ -70,14 +70,19 @@ rattle/tools/macos-arm64/smoke.sh
 
 ## What runs
 
-The input must be a single `fn main() -> u8` with zero to eight immutable local declarations
-and a final expression without a semicolon. Use `let name: u8 = expression;` with a distinct
+The input must be a single `fn main() -> u8` with zero to eight local declarations
+and a final expression without a semicolon. Use `let name: u8 = expression;` or `let mut name: u8 = expression;` with a distinct
 name for each binding. Initializers can reference earlier locals. Shadowing is not supported.
 
 Expressions support decimal integers (`7` or `7u8`), local names, parentheses, `+`, `-` and `*`.
 They also support `if left op right { a } else { b }` with `==`, `<` or `>` on bytes. Each branch is one
 expression in braces, and `else if` needs braces (`else { if … }`). [branch.rt](branch.rt) is an example.
 Comparing two bare literals is rejected, because they have type `i32`; compare a typed local.
+
+`while left op right { x = expression; … }` loops while the comparison holds. The body holds only
+assignments to `mut` locals (no `let`, `if` statements or nested loops). [loop.rt](loop.rt) is an example.
+The source check runs the program, since it takes no input, and refuses any overflow, any assignment
+to a local without `mut` and any loop that is still going after 1,000 iterations.
 Every intermediate result must fit in a byte, even in an unused initializer or the branch that is not taken. The source check
 rejects overflow, underflow, unsupported syntax and contracts before code generation.
 
@@ -95,7 +100,9 @@ rejects overflow, underflow, unsupported syntax and contracts before code genera
    uses only scalar byte values, not Linux syscalls or target-specific object layouts.
 4. [The ARM64 emitter](src/Machine.antt) walks MIR statements and operands. It handles
    byte and bool constants, copies, strict arithmetic, unsigned `==`, `<` and `>` (`cmp`, `cset`),
-   scoped loads and stores, blocks, conditions (`cbz`), exits and returns. Both branches of a
+   scoped loads and stores, blocks, conditions (`cbz`), loops (`b` back to a label), exits and
+   returns. Inside a loop no slot has a known value, so arithmetic there checks its result at run time
+   (`b.hi`/`b.lo` to a `brk #1` trap) instead of at compile time. Both branches of a
    condition repeat the code after it, so every path ends in one shared epilogue. It reserves one byte per MIR local in a 16-byte-aligned stack frame (at most
    4,080 bytes). A storage pointer can only refer directly to its scoped byte; its slot
    holds that byte, not a machine pointer. The return value goes in `w0`.
@@ -113,6 +120,6 @@ antt/target/release/antt check --no-cache -j 2 rattle/reference/src
 
 This checks AnTT definitions, **not** contracts on the input program. The native code path
 does not use the borrow checker, the standard library, or the x86-64 Linux proof.
-Calls and loops are not supported yet. A general port also needs a
+Calls, `loop`, `break` and `for` are not supported yet. A general port also needs a
 Darwin ABI and runtime, a native bootstrap, and a correctness argument for the new target.
 The existing [Linux path](../../README.md) is unchanged.

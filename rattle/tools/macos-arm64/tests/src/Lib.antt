@@ -157,3 +157,59 @@ branch_without_return = refl
 
 signed_compare : emits_flagged (Mir.seq (Mir.assign 2 (Mir.binary Mir.lt (Mir.int Mir.i8) (Mir.constant byte 3) (Mir.constant byte 5))) pick) ≡ false
 signed_compare = refl
+
+-- A loop repeats when its body ends. Slots are unknown at its head, so an
+-- overflow that depends on the iteration is checked at run time instead.
+abbrev counting : Mir.Body
+counting = Mir.seq (Mir.assign 0 (Mir.operand (Mir.constant byte 0))) (
+    Mir.seq (Mir.block (Mir.seq (Mir.loop (
+        Mir.seq (Mir.assign 2 (Mir.binary Mir.lt byte (Mir.copy 0) (Mir.constant byte 5)))
+        (Mir.seq (Mir.cond (Mir.copy 2) Mir.skip (Mir.seq (Mir.exit 1) Mir.skip))
+        (Mir.seq (Mir.assign 0 (Mir.binary (Mir.add Mir.strict) byte (Mir.copy 0) (Mir.constant byte 1)))
+          Mir.skip)))) Mir.skip))
+    (Mir.seq (Mir.return (Mir.copy 0)) Mir.skip))
+
+loop_counts : emits_flagged counting ≡ true
+loop_counts = refl
+
+-- The counter is never reset, so an unbounded loop is still emitted. It never leaves.
+abbrev spinning : Mir.Body
+spinning = Mir.seq (Mir.assign 0 (Mir.operand (Mir.constant byte 0))) (
+    Mir.seq (Mir.loop (Mir.seq (Mir.assign 0
+      (Mir.binary (Mir.add Mir.strict) byte (Mir.copy 0) (Mir.constant byte 1))) Mir.skip)) Mir.skip)
+
+loop_without_exit : emits_flagged spinning ≡ true
+loop_without_exit = refl
+
+abbrev returning : Mir.Body
+returning = Mir.seq (Mir.assign 0 (Mir.operand (Mir.constant byte 7)))
+    (Mir.seq (Mir.loop (Mir.seq (Mir.return (Mir.copy 0)) Mir.skip)) Mir.skip)
+
+loop_returns : emits_flagged returning ≡ true
+loop_returns = refl
+
+-- A slot that is uninitialized at the head stays unreadable inside the loop.
+loop_uninitialized : emits_flagged (Mir.seq (Mir.loop (Mir.seq (Mir.return (Mir.copy 0)) Mir.skip)) Mir.skip) ≡ false
+loop_uninitialized = refl
+
+-- exit 0 of a loop goes back to its head.
+abbrev continued : Mir.Body
+continued = Mir.seq (Mir.assign 0 (Mir.operand (Mir.constant byte 7)))
+    (Mir.seq (Mir.loop (Mir.seq (Mir.exit 0) Mir.skip)) Mir.skip)
+
+loop_continue : emits_flagged continued ≡ true
+loop_continue = refl
+
+abbrev dead_end : Mir.Body
+dead_end = Mir.seq (Mir.assign 0 (Mir.operand (Mir.constant byte 7)))
+    (Mir.seq (Mir.block (Mir.seq (Mir.loop (Mir.seq (Mir.exit 1) Mir.skip)) Mir.skip)) Mir.skip)
+
+-- Leaving the loop and then falling off the function has no return.
+loop_leaves_without_return : emits_flagged dead_end ≡ false
+loop_leaves_without_return = refl
+
+abbrev unit_constant : Mir.Body
+unit_constant = Mir.seq (Mir.assign 0 (Mir.operand (Mir.constant Mir.unit 1))) done
+
+unit_must_be_zero : emits_flagged unit_constant ≡ false
+unit_must_be_zero = refl

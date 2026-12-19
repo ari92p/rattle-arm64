@@ -71,6 +71,22 @@ grep -Eq '^[[:space:]]*cbz[[:space:]]+w' "$asm"
 /usr/bin/clang -arch arm64 "$asm" -o "$program"
 check_exit branch.rt 42
 
+# Loops: the source check runs the program, the backend loops at run time.
+run_case loop.rt 36
+run_rt 'fn main() -> u8 { let mut x: u8 = 2; x }' 2
+run_rt 'fn main() -> u8 { let mut i: u8 = 0; while i < 5 { i = i + 1; } i }' 5
+run_rt 'fn main() -> u8 { let mut i: u8 = 9; while i < 5 { i = i + 1; } i }' 9
+run_rt 'fn main() -> u8 { let mut n: u8 = 200; let mut c: u8 = 0; while n > 0 { n = n - 8; c = c + 1; } c }' 25
+run_rt 'fn main() -> u8 { let mut a: u8 = 0; let mut b: u8 = 1; let mut n: u8 = 0; while n < 10 { b = a + b; a = b - a; n = n + 1; } a }' 55
+run_rt 'fn main() -> u8 { let mut i: u8 = 0; let mut s: u8 = 0; while i < 6 { s = s + (if i > 2 { 10 } else { 1 }); i = i + 1; } s }' 33
+asm="$work/loop.s"
+/usr/bin/python3 compile.py -S loop.rt -o "$asm"
+grep -Eq '^Lh[a-z]*:' "$asm"
+grep -Eq '^[[:space:]]*b[[:space:]]+Lh[a-z]*$' "$asm"
+grep -Eq '^[[:space:]]*b\.hi[[:space:]]+Ltrap' "$asm"
+/usr/bin/clang -arch arm64 "$asm" -o "$program"
+check_exit loop.rt 36
+
 # Check both output modes with the same program. A literal return alone is not enough.
 run_case rgb332.rt 171
 asm="$work/color packing.s"
@@ -134,7 +150,6 @@ reject 'fn main() -> u8 { missing }'
 reject 'fn main() -> u8 { let x: u8 = x + 1; x }'
 reject 'fn main() -> u8 { let x: u8 = y; let y: u8 = 1; x }'
 reject 'fn main() -> u8 { let x: u8 = 2; let x: u8 = 3; x }'
-reject 'fn main() -> u8 { let mut x: u8 = 2; x }'
 reject 'fn main() -> u8 { let x: u16 = 2; x }'
 reject 'fn main() -> u8 { let x = 2; x }'
 reject 'fn main() -> u8 { let x: u8 = 256; 0 }'

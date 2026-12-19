@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Sums 1 + 2 + ... + 8 and stops at 36.
+fn main() -> u8 {
+    let mut i: u8 = 0;
+    let mut sum: u8 = 0;
+    while i < 8 {
+        i = i + 1;
+        sum = sum + i;
+    }
+    sum
+}
