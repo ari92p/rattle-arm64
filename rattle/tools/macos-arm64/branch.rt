@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn main() -> u8 {
+    let a: u8 = 7;
+    let b: u8 = 3;
+    if a > b {
+        if a == 7 { a * 6 } else { 1 }
+    } else {
+        2
+    }
+}

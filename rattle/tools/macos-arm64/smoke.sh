@@ -49,6 +49,28 @@ run_case "$source_file" 76
 printf '%s\n' 'fn main() -> u8 { let a: u8 = 11; let b: u8 = a * 2; (b - a) * (a + a) }' > "$source_file"
 run_case "$source_file" 242
 
+# Conditions: each case takes one path, so a wrong jump or flag gives a wrong exit status.
+run_case branch.rt 42
+run_rt() { printf '%s\n' "$1" > "$source_file"; run_case "$source_file" "$2"; }
+run_rt 'fn main() -> u8 { let a: u8 = 3; if a < 5 { 10 } else { 20 } }' 10
+run_rt 'fn main() -> u8 { let a: u8 = 7; if a < 5 { 10 } else { 20 } }' 20
+run_rt 'fn main() -> u8 { let a: u8 = 5; if a < 5 { 10 } else { 20 } }' 20
+run_rt 'fn main() -> u8 { let a: u8 = 7; if a == 7 { a + 1 } else { 20 } }' 8
+run_rt 'fn main() -> u8 { let a: u8 = 7; if a == 6 { 1 } else { 2 } }' 2
+run_rt 'fn main() -> u8 { let a: u8 = 7; if a > 6 { 1 } else { 2 } }' 1
+run_rt 'fn main() -> u8 { let a: u8 = 6; if a > 6 { 1 } else { 2 } }' 2
+run_rt 'fn main() -> u8 { let a: u8 = 7; if a > 3 { if a == 7 { 1 } else { 2 } } else { 3 } }' 1
+run_rt 'fn main() -> u8 { let a: u8 = 7; if a > 9 { 1 } else { if a == 7 { 5 } else { 6 } } }' 5
+run_rt 'fn main() -> u8 { let a: u8 = 7; (if a > 3 { 4 } else { 5 }) * 2 + (if a < 3 { 1 } else { 100 }) }' 108
+run_rt 'fn main() -> u8 { let a: u8 = 1; 255u8 - (if a < 2 { 5 } else { 6 }) }' 250
+asm="$work/branch.s"
+/usr/bin/python3 compile.py -S branch.rt -o "$asm"
+grep -Eq '^[[:space:]]*cmp[[:space:]]+w' "$asm"
+grep -Eq '^[[:space:]]*cset[[:space:]]+w' "$asm"
+grep -Eq '^[[:space:]]*cbz[[:space:]]+w' "$asm"
+/usr/bin/clang -arch arm64 "$asm" -o "$program"
+check_exit branch.rt 42
+
 # Check both output modes with the same program. A literal return alone is not enough.
 run_case rgb332.rt 171
 asm="$work/color packing.s"
@@ -119,5 +141,16 @@ reject 'fn main() -> u8 { let x: u8 = 256; 0 }'
 reject 'fn main() -> u8 { let x: u8 = 250; x + 6 }' -S
 reject 'fn main() -> u8 { let a: u8 = 1; a - 2 }' --emit-mir
 reject 'fn main() -> u8 { let a: u8 = 1; #[allow(unused)] let b: u8 = 2; a }'
+# Two bare literals compare as i32, which the backend does not lower.
+reject 'fn main() -> u8 { if 1 < 2 { 1 } else { 2 } }'
+reject 'fn main() -> u8 { if 1 < 2 { 1 } }'
+reject 'fn main() -> u8 { if 1 { 1 } else { 2 } }'
+reject 'fn main() -> u8 { if 1 != 2 { 1 } else { 2 } }'
+reject 'fn main() -> u8 { if 1 < 2 { 250 + 10 } else { 1 } }'
+reject 'fn main() -> u8 { if 1 < 2 { 1 } else { 2 - 3 } }'
+reject 'fn main() -> u8 { if 1 < 2 { let x: u8 = 1; x } else { 2 } }'
+reject 'fn main() -> u8 { if 1 < 2 { 1 } else if 2 < 3 { 2 } else { 3 } }'
+reject 'fn main() -> u8 { if 1 < 2 { 1; 2 } else { 3 } }'
+reject 'fn main() -> u8 { let a: u8 = 250; if a < 5 { 1 } else { a + 10 } }' -S
 reject "$ninth"
 echo 'macOS arm64 smoke tests passed'

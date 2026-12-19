@@ -75,7 +75,10 @@ and a final expression without a semicolon. Use `let name: u8 = expression;` wit
 name for each binding. Initializers can reference earlier locals. Shadowing is not supported.
 
 Expressions support decimal integers (`7` or `7u8`), local names, parentheses, `+`, `-` and `*`.
-Every intermediate result must fit in a byte, even in an unused initializer. The source check
+They also support `if left op right { a } else { b }` with `==`, `<` or `>` on bytes. Each branch is one
+expression in braces, and `else if` needs braces (`else { if … }`). [branch.rt](branch.rt) is an example.
+Comparing two bare literals is rejected, because they have type `i32`; compare a typed local.
+Every intermediate result must fit in a byte, even in an unused initializer or the branch that is not taken. The source check
 rejects overflow, underflow, unsupported syntax and contracts before code generation.
 
 ## From source to ARM64
@@ -91,8 +94,9 @@ rejects overflow, underflow, unsupported syntax and contracts before code genera
    [still selects x86-64](../../reference/src/Program/Linking.antt). The supported subset
    uses only scalar byte values, not Linux syscalls or target-specific object layouts.
 4. [The ARM64 emitter](src/Machine.antt) walks MIR statements and operands. It handles
-   byte constants, copies, strict arithmetic, scoped loads and stores, blocks, exits and
-   returns. It reserves one byte per MIR local in a 16-byte-aligned stack frame (at most
+   byte and bool constants, copies, strict arithmetic, unsigned `==`, `<` and `>` (`cmp`, `cset`),
+   scoped loads and stores, blocks, conditions (`cbz`), exits and returns. Both branches of a
+   condition repeat the code after it, so every path ends in one shared epilogue. It reserves one byte per MIR local in a 16-byte-aligned stack frame (at most
    4,080 bytes). A storage pointer can only refer directly to its scoped byte; its slot
    holds that byte, not a machine pointer. The return value goes in `w0`.
    If lowering fails, the build stops; there is no syntax-based fallback.
@@ -109,6 +113,6 @@ antt/target/release/antt check --no-cache -j 2 rattle/reference/src
 
 This checks AnTT definitions, **not** contracts on the input program. The native code path
 does not use the borrow checker, the standard library, or the x86-64 Linux proof.
-Calls, conditional branches and loops are not supported yet. A general port also needs a
+Calls and loops are not supported yet. A general port also needs a
 Darwin ABI and runtime, a native bootstrap, and a correctness argument for the new target.
 The existing [Linux path](../../README.md) is unchanged.

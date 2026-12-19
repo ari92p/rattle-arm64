@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Experimental Darwin arm64 lowering for immutable u8 locals and arithmetic.
+-- Experimental Darwin arm64 lowering for immutable u8 locals, arithmetic and if/else.
 pub mod Machine
 pub mod Reference
 
@@ -16,7 +16,7 @@ from Rattle.syntax.specs.Lookahead use at, at_list_end, at_word, non, ◌or◌
 from Rattle.syntax.specs.Notation use Rule, is, repeat, token, ◌<·◌, ◌~◌, ◌⇒◌, ◌∣◌
 from Rattle.syntax.specs.Tokens use decimal_end
 from Rattle.syntax.types use
-    CloseBrace, ColonColon, Minus, Plus, Pound, Star, token-TokenKind as TokenKind
+    CloseBrace, ColonColon, EqEq, Gt, Lt, Minus, Plus, Pound, Star, token-TokenKind as TokenKind
 from RattleDarwin.Machine use emit
 from RattleDarwin.Reference use Report, inspect as reference_main
 from RattleLemmas.Options use is_none
@@ -24,7 +24,7 @@ from RattleLemmas.Tests use if◌then◌else◌
 from RattleLemmas.Text use codes
 from RattleReference.Prelude.Actions use accepted, refused
 from RattleReference.Prelude.Failures use Failure
-from native.Bool use ltb
+from native.Bool use eqb, ltb
 from native.List use drop, length
 from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
@@ -62,11 +62,26 @@ abbrev simple_name : Ast Sort.path → Option Text
 simple_name (Ast.plain_path (Ast.cons (Ast.plain_segment name Ast.nil) Ast.nil)) = some name
 simple_name _ = none
 
+abbrev compare : ℕ → TokenKind → ℕ → Option Bool
+compare x EqEq y = some (eqb x y)
+compare x Lt y = some (ltb x y)
+compare x Gt y = some (ltb y x)
+compare _ _ _ = none
+
+-- Both branches are checked, as the backend emits both. The condition picks the value.
+-- A branch is a block with one expression, so `else if` needs braces: `else { if ... }`.
 abbrev check_expr : Locals → Ast Sort.expr → Option ℕ
 check_expr _ (Ast.literal word) = literal_byte word
 check_expr locals (Ast.named path) = bind (simple_name path) (lookup locals)
 check_expr locals (Ast.binary left op right) =
     bind (check_expr locals left) λ a. bind (check_expr locals right) λ b. combine a op b
+check_expr locals
+    (Ast.if_else (Ast.binary left op right) (Ast.cons (Ast.evaluate then_value false) Ast.nil)
+      (Ast.some (Ast.block (Ast.cons (Ast.evaluate else_value false) Ast.nil)))) =
+    bind (check_expr locals left) λ a. bind (check_expr locals right) λ b.
+    bind (compare a op b) λ truth.
+    bind (check_expr locals then_value) λ taken. bind (check_expr locals else_value) λ other.
+    some (if truth then taken else other)
 check_expr _ _ = none
 
 -- Keep the existing source subset: up to eight distinct typed bindings.
